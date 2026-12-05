@@ -94,11 +94,15 @@ export async function processPortfolioImage(userId: string, imageId: string) {
     const previewKey = r2Keys.portfolioPreview(userId, image.albumId, image.id);
     const thumbnailKey = r2Keys.portfolioThumbnail(userId, image.albumId, image.id);
     await Promise.all([writeObject(previewKey, result.preview, "image/webp"), writeObject(thumbnailKey, result.thumbnail, "image/webp")]);
-    // First ready image becomes the album cover automatically.
-    const hasCover = await prisma.portfolioImage.count({ where: { albumId: image.albumId, isCover: true } });
-    await prisma.portfolioImage.update({
-      where: { id: image.id },
-      data: { status: "READY", previewKey, thumbnailKey, width: result.width, height: result.height, dominantColor: result.dominantColor, isCover: hasCover === 0 },
+    // First ready image becomes the album cover automatically. Previews finish in parallel (uploads, "Adicionar ao
+    // portfólio"), so the check-then-set runs under a per-album lock: without it two images both became the cover.
+    await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`portfolio-cover:${image.albumId}`}))`;
+      const hasCover = await tx.portfolioImage.count({ where: { albumId: image.albumId, isCover: true } });
+      await tx.portfolioImage.update({
+        where: { id: image.id },
+        data: { status: "READY", previewKey, thumbnailKey, width: result.width, height: result.height, dominantColor: result.dominantColor, isCover: hasCover === 0 },
+      });
     });
     return { status: "READY" };
   } catch (error) {

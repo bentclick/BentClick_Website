@@ -40,6 +40,13 @@ export function listSessionFavoritePhotos(db: Db, clientSessionId: string) {
   });
 }
 
+/** Favourited photos of a session that already have an edited version (photographer view). */
+export function listSessionEditedPhotoIds(db: Db, clientSessionId: string) {
+  return db.photo
+    .findMany({ where: { status: "READY", editedKey: { not: null }, favorites: { some: { clientSessionId } } }, select: { id: true } })
+    .then((rows) => rows.map((r) => r.id));
+}
+
 /** Submits (closes) the selection; false when it was already submitted — atomic, so a double click sends one e-mail. */
 export async function submitSessionSelection(db: Db, clientSessionId: string, data: { clientName: string; clientEmail: string }) {
   const { count } = await db.clientSession.updateMany({ where: { id: clientSessionId, selectionSubmittedAt: null }, data: { ...data, selectionSubmittedAt: new Date() } });

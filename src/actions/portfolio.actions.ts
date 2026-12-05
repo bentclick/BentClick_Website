@@ -5,8 +5,9 @@ import { type ActionResult, ok, toActionError } from "@/lib/actions/result";
 import { assertUser } from "@/lib/auth/session";
 import { idSchema } from "@/lib/validation/common";
 import { photoIdsSchema } from "@/lib/validation/gallery";
-import { createAlbumSchema, moveAlbumSchema, updateAlbumSchema } from "@/lib/validation/portfolio";
-import { createAlbum, deleteAlbum, deletePortfolioImages, moveAlbum, setAlbumCover, updateAlbum } from "@/services/portfolio/portfolio.service";
+import { createAlbumSchema, moveAlbumSchema, portfolioImportSchema, updateAlbumSchema } from "@/lib/validation/portfolio";
+import { addPhotosToPortfolio } from "@/services/portfolio/portfolio-import.service";
+import { createAlbum, deleteAlbum, deletePortfolioImages, listPortfolioAlbums, moveAlbum, setAlbumCover, updateAlbum } from "@/services/portfolio/portfolio.service";
 
 /** Portfolio changes show on the public site immediately (not after the ISR window). */
 function revalidatePortfolio() {
@@ -53,4 +54,23 @@ export async function setAlbumCoverAction(imageId: unknown) {
 
 export async function deletePortfolioImagesAction(imageIds: unknown) {
   return run((userId) => deletePortfolioImages(userId, photoIdsSchema.parse(imageIds)));
+}
+
+/** Albums to pick from in "Adicionar ao portfólio" (read only: nothing to revalidate). */
+export async function listPortfolioAlbumsAction(): Promise<ActionResult<{ id: string; title: string; imageCount: number; isPublished: boolean }[]>> {
+  try {
+    const user = await assertUser();
+    const albums = await listPortfolioAlbums(user.id);
+    return ok(albums.map(({ id, title, imageCount, isPublished }) => ({ id, title, imageCount, isPublished })));
+  } catch (error) {
+    return toActionError(error);
+  }
+}
+
+/** Copies client photos into an album; previews are generated afterwards through the process route. */
+export async function addPhotosToPortfolioAction(input: unknown) {
+  return run((userId) => {
+    const { albumId, photoIds } = portfolioImportSchema.parse(input);
+    return addPhotosToPortfolio(userId, albumId, photoIds);
+  });
 }

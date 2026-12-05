@@ -60,3 +60,41 @@ export function findOwnedImages(db: Db, userId: string, imageIds: string[]) {
 export function nextImageOrder(db: Db, albumId: string) {
   return db.portfolioImage.aggregate({ where: { albumId }, _max: { sortOrder: true } }).then((r) => (r._max.sortOrder ?? -1) + 1);
 }
+
+/** The owner's ready client photos, with what is needed to copy their best version. */
+export function findImportablePhotos(db: Db, userId: string, photoIds: string[]) {
+  return db.photo.findMany({
+    where: { id: { in: photoIds }, userId, status: "READY" },
+    select: {
+      id: true,
+      originalFilename: true,
+      storageKey: true,
+      mimeType: true,
+      fileSize: true,
+      editedKey: true,
+      editedFilename: true,
+      editedMimeType: true,
+      editedFileSize: true,
+    },
+  });
+}
+
+/** Which of these client photos the album already holds. */
+export function findAlbumSourceIds(db: Db, albumId: string, photoIds: string[]) {
+  return db.portfolioImage
+    .findMany({ where: { albumId, sourcePhotoId: { in: photoIds } }, select: { sourcePhotoId: true } })
+    .then((rows) => rows.map((r) => r.sourcePhotoId).filter((id): id is string => id !== null));
+}
+
+/** Reserves the rows first: the unique (album, source photo) index lets only one of two parallel requests copy. */
+export function reserveImportedImages(db: Db, rows: Prisma.PortfolioImageCreateManyInput[]) {
+  return db.portfolioImage.createManyAndReturn({ data: rows, skipDuplicates: true, select: { id: true, sourcePhotoId: true } });
+}
+
+export function markImagesUploaded(db: Db, imageIds: string[]) {
+  return db.portfolioImage.updateMany({ where: { id: { in: imageIds }, status: "PENDING_UPLOAD" }, data: { status: "UPLOADED" } });
+}
+
+export function deleteImageRows(db: Db, imageIds: string[]) {
+  return db.portfolioImage.deleteMany({ where: { id: { in: imageIds } } });
+}

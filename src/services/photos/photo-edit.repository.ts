@@ -35,7 +35,8 @@ export function swapEditedVersion(db: Db, photo: EditablePhoto, data: Prisma.Pho
   return db.photo.updateMany({ where: { id: photo.id, userId: photo.userId, editedKey: photo.editedKey }, data });
 }
 
-type DevelopScope = { galleryId?: string; photoIds?: string[] };
+/** `selectionId` narrows to one client's favourites, `onlyUnedited` to photos without an edited version yet. */
+export type DevelopScope = { galleryId?: string; photoIds?: string[]; selectionId?: string; onlyUnedited?: boolean };
 
 const developable = (userId: string, collectionId: string, scope: DevelopScope): Prisma.PhotoWhereInput => ({
   userId,
@@ -43,6 +44,8 @@ const developable = (userId: string, collectionId: string, scope: DevelopScope):
   status: "READY",
   ...(scope.galleryId ? { galleryId: scope.galleryId } : {}),
   ...(scope.photoIds ? { id: { in: scope.photoIds } } : {}),
+  ...(scope.selectionId ? { favorites: { some: { clientSessionId: scope.selectionId } } } : {}),
+  ...(scope.onlyUnedited ? { editedKey: null } : {}),
 });
 
 /** Ready photos of one of the owner's collections, in grid order, optionally narrowed to a gallery or to given ids. */

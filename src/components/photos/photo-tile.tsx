@@ -1,6 +1,6 @@
 "use client";
 
-import { AlertCircle, Check, Download, ImageIcon, ImageUp, Loader2, MoreHorizontal, RotateCcw, SlidersHorizontal, Star, Trash2, Undo2 } from "lucide-react";
+import { AlertCircle, BookImage, Check, Download, ImageIcon, ImageUp, Loader2, MoreHorizontal, RotateCcw, SlidersHorizontal, Star, Trash2, Undo2 } from "lucide-react";
 import Link from "next/link";
 import { memo } from "react";
 import {
@@ -26,9 +26,11 @@ type Props = {
   onRevertEdited: () => void;
   /** Opens the full-screen viewer; absent while the photo has no preview. */
   onOpen?: () => void;
+  /** Copies the photo into a portfolio album. */
+  onAddToPortfolio?: () => void;
 };
 
-export const PhotoTile = memo(function PhotoTile({ photo, isCover, selecting, selected, onToggleSelect, onSetCover, onDelete, onRetry, onReplaceEdited, onRevertEdited, onOpen }: Props) {
+export const PhotoTile = memo(function PhotoTile({ photo, isCover, selecting, selected, onToggleSelect, onSetCover, onDelete, onRetry, onReplaceEdited, onRevertEdited, onOpen, onAddToPortfolio }: Props) {
   const busy = photo.status === "UPLOADED" || photo.status === "PROCESSING";
   const failed = photo.status === "FAILED";
 
@@ -119,6 +121,11 @@ export const PhotoTile = memo(function PhotoTile({ photo, isCover, selecting, se
             {photo.isEdited ? (
               <DropdownMenuItem onSelect={onRevertEdited}>
                 <Undo2 /> Voltar ao original
+              </DropdownMenuItem>
+            ) : null}
+            {onAddToPortfolio ? (
+              <DropdownMenuItem disabled={photo.status !== "READY"} onSelect={onAddToPortfolio}>
+                <BookImage /> Adicionar ao portfólio
               </DropdownMenuItem>
             ) : null}
             {failed ? (

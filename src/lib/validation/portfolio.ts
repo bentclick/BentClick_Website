@@ -26,4 +26,9 @@ export const portfolioPresignSchema = z.object({
 export const portfolioResignSchema = z.object({ imageId: idSchema });
 export const portfolioCompleteSchema = z.object({ imageIds: z.array(idSchema).min(1).max(MAX_FILES_PER_BATCH) });
 
+/** Client photos copied into a portfolio album, sent in small lots (each copy is a server-side R2 copy). */
+export const MAX_PORTFOLIO_IMPORT = 20;
+export const portfolioImportSchema = z.object({ albumId: idSchema, photoIds: z.array(idSchema).min(1).max(MAX_PORTFOLIO_IMPORT) });
+export type PortfolioImportResult = { added: string[]; alreadyIn: number; failed: number };
+
 export type AlbumInput = z.infer<typeof albumInputSchema>;

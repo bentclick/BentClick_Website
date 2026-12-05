@@ -90,13 +90,13 @@ function DesktopEditor({ session }: { session: DevelopSession }) {
 }
 
 /** Full-screen editor. The 35 MB engine only loads on a computer, where it can actually run. */
-export function DevelopEditor({ session }: { session: DevelopSession }) {
+export function DevelopEditor({ session, backHref }: { session: DevelopSession; backHref?: string }) {
   const isDesktop = useSyncExternalStore(subscribe, () => window.matchMedia(DESKTOP).matches, () => false);
 
   return (
     <div className="fixed inset-0 bg-[#1c1c1c]">
       <header className="flex h-12 items-center gap-4 px-4 text-white">
-        <Link href={`/dashboard/collections/${session.collectionId}`} className="inline-flex items-center gap-2 text-[12.5px] text-white/80 hover:text-white">
+        <Link href={backHref ?? `/dashboard/collections/${session.collectionId}`} className="inline-flex items-center gap-2 text-[12.5px] text-white/80 hover:text-white">
           <ArrowLeft className="size-4" /> Voltar
         </Link>
         <span className="truncate text-[13px]">

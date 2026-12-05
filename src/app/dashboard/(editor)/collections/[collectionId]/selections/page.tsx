@@ -3,6 +3,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { SelectionActions } from "@/components/admin/selections/selection-actions";
+import { SelectionEditing } from "@/components/admin/selections/selection-editing";
 import { EmptyState } from "@/components/ui/empty-state";
 import { formatDate, pluralize } from "@/lib/utils/format";
 import { idSchema } from "@/lib/validation/common";
@@ -27,6 +28,8 @@ export default async function SelectionsPage({ params, searchParams }: Props) {
       throw e;
     });
     const label = detail.session.clientName ?? "Visitante sem nome";
+    const edited = new Set(detail.editedIds);
+    const editedCount = detail.photos.filter((p) => edited.has(p.id)).length;
 
     return (
       <div>
@@ -39,6 +42,7 @@ export default async function SelectionsPage({ params, searchParams }: Props) {
             <p className="mt-2 text-[12.5px] text-muted-foreground">
               {pluralize(detail.photos.length, "foto selecionada", "fotos selecionadas")}
               {detail.session.clientEmail ? ` · ${detail.session.clientEmail}` : ""}
+              {detail.photos.length > 0 ? ` · ${editedCount} de ${detail.photos.length} editadas` : ""}
             </p>
           </div>
           <SelectionActions
@@ -51,12 +55,25 @@ export default async function SelectionsPage({ params, searchParams }: Props) {
           />
         </header>
 
+        <div className="mt-4">
+          <SelectionEditing
+            collectionId={collection.id}
+            collectionTitle={collection.title}
+            sessionId={detail.session.id}
+            photoIds={detail.photos.map((p) => p.id)}
+            editedCount={editedCount}
+          />
+        </div>
+
         <ul className="mt-8 grid grid-cols-3 gap-2 sm:grid-cols-4 lg:grid-cols-6">
           {detail.photos.map((p) => (
             <li key={p.id}>
-              <figure className="overflow-hidden rounded-[4px] bg-subtle">
+              <figure className="relative overflow-hidden rounded-[4px] bg-subtle">
                 {/* eslint-disable-next-line @next/next/no-img-element -- signed storage URL */}
                 <img src={p.thumbUrl} alt={p.filename} loading="lazy" className="aspect-square w-full object-contain" />
+                {edited.has(p.id) ? (
+                  <span className="pointer-events-none absolute left-1.5 top-1.5 rounded-[3px] bg-black/60 px-1.5 py-0.5 text-[10.5px] font-medium text-white">Editada</span>
+                ) : null}
                 <figcaption className="truncate px-1.5 py-1 text-[11px] text-muted-foreground">{p.filename}</figcaption>
               </figure>
             </li>

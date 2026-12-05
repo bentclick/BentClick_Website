@@ -2,7 +2,7 @@ import "server-only";
 import { prisma } from "@/lib/db/prisma";
 import { NotFoundError } from "@/services/errors";
 import { findOwnedCollection } from "@/services/collections/collection.repository";
-import { clearSessionFavorites, findOwnedClientSession, reopenSessionSelection, listCollectionSelections, listSessionFavoritePhotos } from "./favorite.repository";
+import { clearSessionFavorites, findOwnedClientSession, reopenSessionSelection, listCollectionSelections, listSessionEditedPhotoIds, listSessionFavoritePhotos } from "./favorite.repository";
 import { sessionFavoritePhotos } from "./favorites.service";
 
 export type SelectionSummary = {
@@ -31,7 +31,8 @@ export async function listSelections(userId: string, collectionId: string): Prom
 export async function getSelection(userId: string, clientSessionId: string) {
   const session = await findOwnedClientSession(prisma, userId, clientSessionId);
   if (!session) throw new NotFoundError("Selection");
-  return { session, photos: await sessionFavoritePhotos(session.id, null) }; // the owner sees every preview
+  const [photos, editedIds] = await Promise.all([sessionFavoritePhotos(session.id, null), listSessionEditedPhotoIds(prisma, session.id)]); // the owner sees every preview
+  return { session, photos, editedIds };
 }
 
 /** Plain list of original filenames — pasted straight into Lightroom's filter. */

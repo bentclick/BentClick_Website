@@ -2,7 +2,7 @@ import "server-only";
 import { prisma } from "@/lib/db/prisma";
 import { MAX_DEVELOP_BATCH, type OpenedPhoto, withOpenNames } from "@/lib/develop/develop-batch";
 import { NotFoundError } from "@/services/errors";
-import { findDevelopablePhotos, findEditablePhoto, findOwnedCollectionTitle } from "./photo-edit.repository";
+import { type DevelopScope, findDevelopablePhotos, findEditablePhoto, findOwnedCollectionTitle } from "./photo-edit.repository";
 
 
 /**
@@ -21,8 +21,8 @@ export async function getDevelopSession(userId: string, photoId: string): Promis
   return { collectionId: photo.collectionId, title: photo.originalFilename, photos: withOpenNames([toPhoto(photo)]), total: 1 };
 }
 
-/** A gallery of a collection, or the chosen photos of it, opened together. */
-export async function getBatchDevelopSession(userId: string, collectionId: string, scope: { galleryId?: string; photoIds?: string[] }): Promise<DevelopSession> {
+/** A gallery of a collection, the chosen photos of it, or a client's selection, opened together. */
+export async function getBatchDevelopSession(userId: string, collectionId: string, scope: DevelopScope): Promise<DevelopSession> {
   const collection = await findOwnedCollectionTitle(prisma, userId, collectionId);
   if (!collection) throw new NotFoundError("Collection");
   const { rows, total } = await findDevelopablePhotos(prisma, userId, collectionId, scope, MAX_DEVELOP_BATCH);

@@ -1,5 +1,5 @@
 import "server-only";
-import { DeleteObjectsCommand, GetObjectCommand, HeadObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
+import { CopyObjectCommand, DeleteObjectsCommand, GetObjectCommand, HeadObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
 import { Upload } from "@aws-sdk/lib-storage";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import type { Readable } from "node:stream";
@@ -40,6 +40,21 @@ export async function writeObject(key: string, body: Buffer, contentType: string
   const { client, bucket } = requireR2();
   await client.send(
     new PutObjectCommand({ Bucket: bucket, Key: key, Body: body, ContentType: contentType, CacheControl: "private, max-age=31536000, immutable" }),
+  );
+}
+
+/** Server-side copy inside the bucket: the bytes never pass through the app (up to 5 GB, far above any photo). */
+export async function copyObject(fromKey: string, toKey: string, contentType: string): Promise<void> {
+  const { client, bucket } = requireR2();
+  await client.send(
+    new CopyObjectCommand({
+      Bucket: bucket,
+      Key: toKey,
+      CopySource: `${bucket}/${fromKey.split("/").map(encodeURIComponent).join("/")}`,
+      ContentType: contentType,
+      MetadataDirective: "REPLACE",
+      CacheControl: "private, max-age=31536000, immutable",
+    }),
   );
 }
 

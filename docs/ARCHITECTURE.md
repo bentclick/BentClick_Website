@@ -276,6 +276,13 @@ User 1─* Watermark
 User 1─* PortfolioAlbum 1─* PortfolioImage       (independent from client photos)
 ```
 
+"Adicionar ao portfólio" (photo menu, grid selection, client selection page) copies a client photo into an album: the
+edited version when there is one, else the original, by a server-side R2 copy (`services/portfolio/portfolio-import.service.ts`,
+`lib/portfolio/portfolio-import.ts`). `PortfolioImage.sourcePhotoId` is a plain id (not a relation) with a unique
+`(albumId, sourcePhotoId)`: the copy outlives the delivery (expired or deleted collection) and the same photo is never added
+twice to an album. Previews are then rendered one per request through `/api/portfolio/images/:id/process`; the automatic
+album cover is set under a per-album advisory lock, since previews finish in parallel.
+
 Deletion semantics: deleting a Collection cascades to galleries, photos, sessions, favourites, jobs and activity; R2 objects are deleted by the worker *before* the row delete commits (job `PURGE_COLLECTION`).
 
 ---
@@ -351,6 +358,7 @@ Photographer branding in client galleries (logo, accent, font pair from a curate
 | 15 | RAW previews from the embedded JPEG (collections and portfolio) and Content-Security-Policy (`lib/security/csp.ts`, nonce in `proxy.ts`, `/api/csp-report`) | done |
 | 16 | Edited version of a photo: clients see and download it, the original stays intact (`services/photos/photo-edit.service.ts`, `lib/images/photo-source.ts`) | done |
 | 17 | RAW editor in the dashboard: our LightCraft web build (official tag + patches in `vendor/lightcraft`) in a same-origin frame (`public/lightcraft`, `components/admin/develop`, `lightcraftCsp`) | done |
+| 18 | Work on a client's selection: "Revelar seleção" / "Só as não editadas" open it in the editor (`?selecao=`, `?pendentes=1`), edited badge and count on the selection page; "Adicionar ao portfólio" from any collection | done |
 | 13 | Photographer portrait (About + home), contact form → leads ("Contatos" in the dashboard, convert to client, e-mail notification) | done |
 
 Public pages use ISR (`revalidate = 600`) and therefore read the database at build time.

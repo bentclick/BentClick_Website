@@ -1,17 +1,19 @@
 "use client";
 
-import { Loader2, SlidersHorizontal, Trash2, Upload } from "lucide-react";
+import { BookImage, Loader2, SlidersHorizontal, Trash2, Upload } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { toast } from "sonner";
 import { deletePhotosAction, setCoverPhotoAction } from "@/actions/photo.actions";
+import { AddToPortfolioDialog, portfolioProgressText } from "@/components/admin/portfolio/add-to-portfolio-dialog";
 import { Dropzone } from "@/components/photos/dropzone";
 import { PhotoTile } from "@/components/photos/photo-tile";
 import { UploadDialog } from "@/components/photos/upload-dialog";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { useEditedVersions } from "@/hooks/use-edited-versions";
+import { usePortfolioImport } from "@/hooks/use-portfolio-import";
 import { useUploadQueue } from "@/hooks/use-upload-queue";
 import { isFinished } from "@/lib/uploads/upload-queue";
 import { collectionUploadAdapter } from "@/lib/uploads/upload-api";
@@ -33,10 +35,12 @@ type Props = {
   gallery: { id: string; name: string; photoCount: number };
   photos: EditorPhoto[];
   coverPhotoId: string | null;
+  /** Suggested name when a new portfolio album is created from this collection. */
+  collectionTitle?: string;
 };
 
 /** Orchestrates the gallery grid, uploads and photo actions; business rules live server-side. */
-export function EditorPhotos({ collectionId, gallery, photos, coverPhotoId }: Props) {
+export function EditorPhotos({ collectionId, gallery, photos, coverPhotoId, collectionTitle = "" }: Props) {
   const router = useRouter();
   const adapter = useMemo(() => collectionUploadAdapter({ collectionId, galleryId: gallery.id }), [collectionId, gallery.id]);
   const { queue, items } = useUploadQueue(adapter);
@@ -52,6 +56,8 @@ export function EditorPhotos({ collectionId, gallery, photos, coverPhotoId }: Pr
   const editedTarget = useRef<string | null>(null); // null = batch matched by filename
   const [confirmRevert, setConfirmRevert] = useState<string | null>(null);
   const [viewing, setViewing] = useState<string | null>(null);
+  const [toPortfolio, setToPortfolio] = useState<string[] | null>(null);
+  const portfolio = usePortfolioImport();
   const viewable = useMemo(() => viewablePhotos(photos), [photos]);
   const canView = useMemo(() => new Set(viewable.map((p) => p.id)), [viewable]);
   const developBase = `/dashboard/revelar/colecao/${collectionId}`;
@@ -186,6 +192,7 @@ export function EditorPhotos({ collectionId, gallery, photos, coverPhotoId }: Pr
                 onReplaceEdited={() => pickEdited(photo.id)}
                 onRevertEdited={() => setConfirmRevert(photo.id)}
                 onOpen={canView.has(photo.id) ? () => setViewing(photo.id) : undefined}
+                onAddToPortfolio={() => setToPortfolio([photo.id])}
               />
             </li>
           ))}
@@ -215,6 +222,9 @@ export function EditorPhotos({ collectionId, gallery, photos, coverPhotoId }: Pr
               </Link>
             </Button>
           ) : null}
+          <Button size="sm" variant="ghost" disabled={readySelected.length === 0 || portfolio.progress !== null} onClick={() => setToPortfolio(readySelected)}>
+            <BookImage /> Portfólio
+          </Button>
           <Button size="sm" variant="danger" onClick={() => setConfirmDelete([...selected])}>
             <Trash2 /> Excluir
           </Button>
@@ -268,6 +278,25 @@ export function EditorPhotos({ collectionId, gallery, photos, coverPhotoId }: Pr
           </div>
         </DialogContent>
       </Dialog>
+
+      <AddToPortfolioDialog
+        open={toPortfolio !== null}
+        onOpenChange={(o) => !o && setToPortfolio(null)}
+        photoCount={toPortfolio?.length ?? 0}
+        suggestedTitle={collectionTitle}
+        onConfirm={(album) => {
+          const ids = toPortfolio ?? [];
+          setSelected(new Set());
+          setSelecting(false);
+          void portfolio.run(album, ids);
+        }}
+      />
+
+      {portfolio.progress ? (
+        <p role="status" className="fixed bottom-5 left-1/2 z-30 inline-flex h-11 -translate-x-1/2 items-center gap-2.5 rounded-full bg-foreground px-4 text-[12.5px] text-white shadow-[0_12px_32px_-12px_rgba(17,17,17,0.5)]">
+          <Loader2 className="size-4 animate-spin" /> Portfólio · {portfolioProgressText(portfolio.progress)}
+        </p>
+      ) : null}
 
       {viewing ? <PhotoViewer photos={viewable} startId={viewing} onClose={() => setViewing(null)} /> : null}
     </div>
