@@ -15,7 +15,7 @@ A ressalva é a maturidade. O projeto se declara **alpha** e estima cerca de 51%
 | Licença | MIT ou Apache-2.0. O nome e a marca ArtCraft não entram na licença: versão modificada precisa removê-los |
 | Versão web | WebAssembly + WebGL2, site estático, cerca de 4,6 MB (gzip) mais uma fonte opcional de 16 MB |
 | Integração | Modo quadro `?host=parent`, por `postMessage`, **somente na mesma origem**. Mensagens: `lightcraft:open`, `lightcraft:cmd`, `lightcraft:ready`, `lightcraft:save`, `lightcraft:dirty`, `lightcraft:failed` |
-| PC e web | Mesmo programa e mesmo código de revelação. Na web as fotos são processadas pela CPU em workers; máscaras com IA (objeto/descrição), reconhecimento de rostos e importar/exportar presets em arquivo não existem |
+| PC e web | Mesmo programa e mesmo código de revelação. Na web as fotos são processadas pela CPU em workers; reconhecimento de rostos e importar/exportar presets em arquivo não existem |
 | Salvamento | `lightcraft:save` entrega o arquivo exportado como `{name, bytes}`. A documentação não fala em devolver os ajustes |
 | Automação | `lightcraft.command(id, paramsJson)` executa qualquer comando do editor |
 | Formatos | DNG, CR2/CR3, ARW, NEF, RAF, RW2/RWL, PEF, ORF, SRW |
@@ -74,7 +74,8 @@ O LightCraft web oficial (0.19.0 e 0.20.0) trava ao revelar qualquer RAW: um pan
 - Álbum inteiro (`/dashboard/revelar/colecao/[id]?galeria=` ou `?fotos=`, até 200): "Revelar no site" na barra da galeria ou "Revelar" na seleção. As fotos entram uma a uma (cada `lightcraft:open` seguido de um `library.info`, cuja resposta prova que o editor já pegou o arquivo, para não pôr o álbum todo na memória de uma vez). Cada foto abre com um nome único na sessão (`DSC_0001_2.ARW` quando dois arquivos têm o mesmo nome), porque o nome exportado é o único elo de volta à foto (`src/lib/develop/develop-batch.ts`). "Salvar todas" manda `library.selectAll` e depois `app.export`; "Salvar selecionadas" exporta só a seleção do editor. Os envios vão em fila, um por vez, e esperam quando o limite de 60 por minuto responde 429 (`edit-upload-queue.ts`). Um arquivo idêntico byte a byte a outro do álbum não entra no editor (ele descarta duplicatas pelo conteúdo) e fica sem versão editada.
 - Ponte em componente próprio: baixa o RAW por link assinado curto, envia com `lightcraft:open`, recebe o resultado e sobe a versão editada por URL assinada, como nos uploads atuais.
 - Avisar antes de sair com edição não salva, usando `lightcraft:dirty`.
-- Política própria para `/lightcraft/*`, sem acesso à rede além dos próprios arquivos e com o script conferido por hash; a página do painel não precisou de mudança no CSP.
+- Máscaras com IA (Objeto, Descrever, Assunto, Céu, Fundo): a versão oficial não tem na web; a nossa tem desde `0.20.0-bentclick.3`, com modelos que rodam no navegador (`vendor/lightcraft/README.md`).
+- Política própria para `/lightcraft/*`, sem acesso à rede além do próprio site e do nosso bucket (modelos das máscaras de IA) e com o script conferido por hash; a página do painel não precisou de mudança no CSP.
 - Liberar somente em computador com Chrome ou Edge.
 
 ### Fase 3: fluxo de trabalho

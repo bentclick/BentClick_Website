@@ -33,5 +33,7 @@ export const r2Keys = {
     `${root(userId)}/portfolio/${albumId}/originals/${imageId}.${extension}`,
   portfolioPreview: (userId: string, albumId: string, imageId: string) => `${root(userId)}/portfolio/${albumId}/previews/${imageId}.webp`,
   portfolioThumbnail: (userId: string, albumId: string, imageId: string) => `${root(userId)}/portfolio/${albumId}/thumbnails/${imageId}.webp`,
+  /** Shared by every account, named by content: a new version of a model is a new object. */
+  aiModel: (sha256: string) => `system/ai-models/${sha256}`,
   collectionPrefix: collectionRoot,
 };

@@ -14,7 +14,7 @@
 export const STRICT_PREFIXES = ["dashboard", "login", "ativar-2fa", "esqueci-senha", "redefinir-senha", "g"] as const;
 
 /** The RAW editor, our build of LightCraft (vendor/lightcraft): public/lightcraft/<version>. Bumping it means testing it first. */
-export const LIGHTCRAFT_VERSION = "0.20.0-bentclick.2";
+export const LIGHTCRAFT_VERSION = "0.20.0-bentclick.3";
 export const LIGHTCRAFT_BASE = `/lightcraft/${LIGHTCRAFT_VERSION}`;
 /** Its only inline script; csp.test.ts recomputes this from the file. */
 export const LIGHTCRAFT_INLINE_SCRIPT_HASH = "sha256-4HgEuelxRDuqDvdKlQvpBManpPXKzOs1Wui7fv3wL/w=";
@@ -65,9 +65,9 @@ export function strictCsp(nonce: string, env: Env = process.env): string {
 /**
  * The editor runs in a frame of our own panel and shares its origin, so it gets
  * the narrowest policy that lets it work: WebAssembly but never eval, and no
- * network beyond its own files. The panel talks to storage, the editor doesn't.
+ * network beyond this site and our bucket, where the AI mask models are kept.
  */
-export function lightcraftCsp(): string {
+export function lightcraftCsp(env: Env = process.env): string {
   return [
     "default-src 'none'",
     `script-src 'self' '${LIGHTCRAFT_INLINE_SCRIPT_HASH}' 'wasm-unsafe-eval'`,
@@ -75,7 +75,7 @@ export function lightcraftCsp(): string {
     "style-src 'unsafe-inline'",
     "img-src 'self' data: blob:",
     "font-src 'self'",
-    "connect-src 'self'",
+    `connect-src ${["'self'", ...storageOrigins(env)].join(" ")}`,
     "base-uri 'none'",
     "form-action 'none'",
     "frame-ancestors 'self'",

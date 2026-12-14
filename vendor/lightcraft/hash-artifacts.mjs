@@ -7,7 +7,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const TEXT = /\.(html|js|txt|json|css)$|(^|\/)(LICENSE-[A-Z]+|NOTICE)$/;
+const TEXT = /\.(html|m?js|txt|json|css)$|(^|\/)(LICENSE-[A-Z]+|NOTICE(-AI)?)$/;
 
 function files(dir) {
   return readdirSync(dir).flatMap((name) => {

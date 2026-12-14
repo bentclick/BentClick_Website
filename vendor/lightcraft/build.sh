@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Builds the editor served at /lightcraft/<version>: the official LightCraft tag plus the patches in ./patches.
 # Usage: vendor/lightcraft/build.sh <empty work dir>
-# Needs git, rustup (the toolchain is installed here) and Python. It takes a few minutes.
+# Needs git, Node, rustup (the toolchain is installed here) and Python. It takes a few minutes.
 set -euo pipefail
 
 TAG=v0.20.0
 # The commit the tag pointed to when we audited it: a moved tag stops the build instead of shipping other code.
 COMMIT=192ff72923c39e6623f2c7ff67ab3a119deb8071
-VERSION=0.20.0-bentclick.2   # keep equal to LIGHTCRAFT_VERSION in src/lib/security/csp.ts
+VERSION=0.20.0-bentclick.3   # keep equal to LIGHTCRAFT_VERSION in src/lib/security/csp.ts
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SITE="$(cd "$HERE/../.." && pwd)"
 WORK="${1:?usage: build.sh <empty work dir>}"
@@ -29,6 +29,10 @@ cargo +1.95 xtask web
 rm -rf "$OUT" && mkdir -p "$OUT"
 cp -r target/web-site/{index.html,lightcraft_web.js,lightcraft_web_bg.wasm,worker.js,snippets} "$OUT/"
 cp LICENSE-MIT LICENSE-APACHE NOTICE assets/fonts/OFL-Inter.txt "$OUT/"
+
+# The AI masks: our worker, the runtime of its models (ONNX Runtime Web, MIT) and the detector's vocabulary.
+npm ci --prefix "$HERE/ai" --ignore-scripts --no-audit --no-fund
+node "$HERE/ai/build.mjs" "$OUT"
 
 # The hashes the test (src/lib/security/lightcraft-artifacts.test.ts) checks: a file swapped in public/ fails CI.
 node "$HERE/hash-artifacts.mjs" "$VERSION" > "$HERE/SHA256SUMS.json"

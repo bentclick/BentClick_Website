@@ -1,0 +1,986 @@
+diff --git a/apps/lightcraft-web/Cargo.toml b/apps/lightcraft-web/Cargo.toml
+index 62fb546..957616c 100644
+--- a/apps/lightcraft-web/Cargo.toml
++++ b/apps/lightcraft-web/Cargo.toml
+@@ -13,7 +13,7 @@ workspace = true
+ crate-type = ["cdylib", "rlib"]
+ 
+ [dependencies]
+-lightcraft-engine = { workspace = true }
++lightcraft-engine = { workspace = true, features = ["sam"] }
+ lightcraft-ui-egui = { workspace = true }
+ lightcraft-codecs = { workspace = true }
+ lightcraft-raster = { workspace = true }
+diff --git a/apps/lightcraft-web/src/lib.rs b/apps/lightcraft-web/src/lib.rs
+index 631e09f..624cad9 100644
+--- a/apps/lightcraft-web/src/lib.rs
++++ b/apps/lightcraft-web/src/lib.rs
+@@ -36,6 +36,8 @@ pub mod wire;
+ #[cfg(target_arch = "wasm32")]
+ mod backend;
+ #[cfg(target_arch = "wasm32")]
++mod masks;
++#[cfg(target_arch = "wasm32")]
+ mod safety;
+ #[cfg(target_arch = "wasm32")]
+ mod web;
+diff --git a/apps/lightcraft-web/src/masks.rs b/apps/lightcraft-web/src/masks.rs
+new file mode 100644
+index 0000000..2a9bcb6
+--- /dev/null
++++ b/apps/lightcraft-web/src/masks.rs
+@@ -0,0 +1,269 @@
++//! AI masks in the browser. The engine queues requests ([`HostJob`]); each one's photo is rendered
++//! by a render worker and handed to `mask-worker.js`, which runs the models (WebGPU, else the
++//! processor) and answers with the selection's logits. One request at a time; nothing leaves the
++//! computer.
++
++use std::cell::RefCell;
++use std::rc::Rc;
++
++use js_sys::{Array, Float32Array, Object, Reflect, Uint8Array};
++use lightcraft_engine::media::RenderJob;
++use lightcraft_engine::pipeline::Rendered;
++use lightcraft_engine::segment::{Ask, HostClick, HostJob, Segmenter};
++use lightcraft_ui_egui::render::{RenderOffload, Slot};
++use wasm_bindgen::JsCast;
++use wasm_bindgen::prelude::*;
++
++use crate::workers::Workers;
++
++/// The models hold a lot of GPU memory: they go after this long without a request.
++const IDLE_MS: f64 = 10.0 * 60.0 * 1000.0;
++
++fn set(o: &Object, k: &str, v: &JsValue) {
++    let _ = Reflect::set(o, &k.into(), v);
++}
++
++fn get(o: &JsValue, k: &str) -> JsValue {
++    Reflect::get(o, &k.into()).unwrap_or(JsValue::UNDEFINED)
++}
++
++/// The photo as the models see it.
++struct Input {
++    key: u64,
++    width: usize,
++    height: usize,
++    rgb: Vec<u8>,
++}
++
++impl Input {
++    fn new(key: u64, r: &Rendered) -> Input {
++        let rgb = r.image.as_bytes().chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
++        Input { key, width: r.image.width, height: r.image.height, rgb }
++    }
++}
++
++enum Stage {
++    Idle,
++    /// Waiting for a free render worker.
++    Queued(HostJob, Box<RenderJob>),
++    Rendering(HostJob),
++    /// With the models, under this id.
++    Asked(u32, HostJob),
++}
++
++/// What the worker said since the last frame.
++enum Said {
++    Progress(String),
++    Done(u32, Result<Option<(usize, Vec<f32>)>, String>),
++    /// The worker itself failed (it couldn't load, or ran out of memory).
++    Died(String),
++}
++
++pub struct AiMasks {
++    worker: Option<web_sys::Worker>,
++    said: Rc<RefCell<Vec<Said>>>,
++    stage: Stage,
++    /// The last whole photo rendered: more clicks on it need no new render.
++    input: Option<Input>,
++    next_id: u32,
++    last_used: f64,
++    ctx: egui::Context,
++}
++
++impl AiMasks {
++    pub fn new(ctx: egui::Context) -> AiMasks {
++        AiMasks { worker: None, said: Rc::default(), stage: Stage::Idle, input: None, next_id: 0, last_used: 0.0, ctx }
++    }
++
++    /// Move the request in hand one step on; called every frame.
++    pub fn tick(&mut self, segmenter: &mut Segmenter, workers: Option<&Workers>, now: f64) {
++        self.hear(segmenter);
++        loop {
++            match std::mem::replace(&mut self.stage, Stage::Idle) {
++                Stage::Idle => {
++                    let Some(job) = segmenter.take_host_job() else {
++                        if self.worker.is_some() && now - self.last_used > IDLE_MS {
++                            self.stop();
++                        }
++                        return;
++                    };
++                    self.last_used = now;
++                    self.start(job);
++                }
++                Stage::Queued(job, render) => {
++                    let Some(w) = workers else {
++                        let r = render.run();
++                        self.rendered(job, r.rendered);
++                        continue;
++                    };
++                    self.stage = match w.clone().try_start(Slot::AiMask, *render) {
++                        None => Stage::Rendering(job),
++                        Some(back) => Stage::Queued(job, Box::new(back)),
++                    };
++                    if matches!(self.stage, Stage::Queued(..)) {
++                        self.ctx.request_repaint_after(std::time::Duration::from_millis(50));
++                        return;
++                    }
++                }
++                Stage::Rendering(job) => match workers.and_then(Workers::take_ai_input) {
++                    Some(r) => self.rendered(job, r),
++                    None => {
++                        self.stage = Stage::Rendering(job);
++                        return;
++                    }
++                },
++                asked @ Stage::Asked(..) => {
++                    self.stage = asked;
++                    return;
++                }
++            }
++        }
++    }
++
++    fn start(&mut self, mut job: HostJob) {
++        if job.key != 0 && self.input.as_ref().is_some_and(|i| i.key == job.key) {
++            return self.ask(job, None);
++        }
++        match job.take_render() {
++            Some(render) => self.stage = Stage::Queued(job, Box::new(render)),
++            None => job.finish(Err("The photo could not be prepared for AI masks".into())),
++        }
++    }
++
++    fn rendered(&mut self, job: HostJob, result: Result<Rendered, String>) {
++        match result {
++            Err(e) => job.finish(Err(e)),
++            Ok(r) => {
++                let input = Input::new(job.key, &r);
++                if job.key == 0 {
++                    self.ask(job, Some(&input));
++                } else {
++                    self.input = Some(input);
++                    self.ask(job, None);
++                }
++            }
++        }
++    }
++
++    /// Hand the request to the models: about `detail` (a part of the photo), else the photo in hand.
++    fn ask(&mut self, job: HostJob, detail: Option<&Input>) {
++        self.next_id = self.next_id.wrapping_add(1);
++        let id = self.next_id;
++        let Some(input) = detail.or(self.input.as_ref()) else {
++            return job.finish(Err("The photo could not be prepared for AI masks".into()));
++        };
++        let photo = Object::new();
++        let key = if detail.is_some() { format!("detail-{id}") } else { input.key.to_string() };
++        let rgb = Uint8Array::from(input.rgb.as_slice());
++        set(&photo, "key", &key.into());
++        set(&photo, "width", &(input.width as u32).into());
++        set(&photo, "height", &(input.height as u32).into());
++        set(&photo, "rgb", &rgb);
++        let task = Object::new();
++        match &job.ask {
++            Ask::Prepare => set(&task, "kind", &"prepare".into()),
++            Ask::Text(t) => {
++                set(&task, "kind", &"text".into());
++                set(&task, "text", &t.as_str().into());
++            }
++            Ask::Clicks(clicks) if !clicks.iter().any(|c| c.positive) => return job.finish(Ok(None)),
++            Ask::Clicks(clicks) => {
++                set(&task, "kind", &"clicks".into());
++                let each = |c: &HostClick| Array::of3(&c.x.into(), &c.y.into(), &u32::from(c.positive).into());
++                set(&task, "clicks", &clicks.iter().map(each).collect::<Array>());
++            }
++        }
++        let message = Object::new();
++        set(&message, "id", &id.into());
++        set(&message, "photo", &photo);
++        set(&message, "task", &task);
++        let sent = self.worker().and_then(|w| w.post_message_with_transfer(&message, &Array::of1(&rgb.buffer())).map_err(|e| format!("{e:?}")));
++        match sent {
++            Ok(()) => self.stage = Stage::Asked(id, job),
++            Err(e) => {
++                log::error!("AI masks: {e}");
++                job.finish(Err("The AI masks could not start in this browser".into()));
++            }
++        }
++    }
++
++    /// Apply what the worker said.
++    fn hear(&mut self, segmenter: &mut Segmenter) {
++        let said = std::mem::take(&mut *self.said.borrow_mut());
++        for s in said {
++            let (id, result) = match s {
++                Said::Progress(p) => {
++                    segmenter.host_progress = Some(p);
++                    continue;
++                }
++                Said::Done(id, result) => (Some(id), result),
++                Said::Died(e) => {
++                    log::error!("AI mask worker: {e}");
++                    self.stop();
++                    (None, Err("The AI masks stopped working; try again".into()))
++                }
++            };
++            segmenter.host_progress = None;
++            match std::mem::replace(&mut self.stage, Stage::Idle) {
++                Stage::Asked(asked, job) if id.is_none_or(|id| id == asked) => job.finish(result),
++                other => self.stage = other,
++            }
++        }
++    }
++
++    fn stop(&mut self) {
++        if let Some(w) = self.worker.take() {
++            w.set_onmessage(None);
++            w.set_onerror(None);
++            w.terminate();
++        }
++    }
++
++    /// The worker, started on the first request.
++    fn worker(&mut self) -> Result<web_sys::Worker, String> {
++        if let Some(w) = &self.worker {
++            return Ok(w.clone());
++        }
++        let opts = web_sys::WorkerOptions::new();
++        opts.set_type(web_sys::WorkerType::Module);
++        opts.set_name("lightcraft-masks");
++        let worker = web_sys::Worker::new_with_options("./mask-worker.js", &opts).map_err(|e| format!("{e:?}"))?;
++        let (said, ctx) = (self.said.clone(), self.ctx.clone());
++        let onmessage = Closure::<dyn FnMut(web_sys::MessageEvent)>::new(move |e: web_sys::MessageEvent| {
++            if let Some(s) = read(&e.data()) {
++                said.borrow_mut().push(s);
++                ctx.request_repaint();
++            }
++        });
++        worker.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
++        onmessage.forget();
++        let (said, ctx) = (self.said.clone(), self.ctx.clone());
++        let onerror = Closure::<dyn FnMut(JsValue)>::new(move |e: JsValue| {
++            said.borrow_mut().push(Said::Died(get(&e, "message").as_string().unwrap_or_else(|| "failed to load".into())));
++            ctx.request_repaint();
++        });
++        worker.set_onerror(Some(onerror.as_ref().unchecked_ref()));
++        onerror.forget();
++        self.worker = Some(worker.clone());
++        Ok(worker)
++    }
++}
++
++/// A message of `mask-worker.js` (its `protocol.ts`).
++fn read(data: &JsValue) -> Option<Said> {
++    let text = |k: &str| get(data, k).as_string().unwrap_or_default();
++    if text("type") == "progress" {
++        let percent = get(data, "percent").as_f64().map(|p| format!("|{p:.0}")).unwrap_or_default();
++        return Some(Said::Progress(text("text") + &percent));
++    }
++    let id = get(data, "id").as_f64()? as u32;
++    if text("type") != "done" {
++        return Some(Said::Done(id, Err(text("error"))));
++    }
++    let mask = get(data, "mask");
++    if mask.is_null() || mask.is_undefined() {
++        return Some(Said::Done(id, Ok(None)));
++    }
++    let side = get(&mask, "side").as_f64()? as usize;
++    Some(Said::Done(id, Ok(Some((side, Float32Array::new(&get(&mask, "logits")).to_vec())))))
++}
+diff --git a/apps/lightcraft-web/src/web.rs b/apps/lightcraft-web/src/web.rs
+index d32ee61..964ac01 100644
+--- a/apps/lightcraft-web/src/web.rs
++++ b/apps/lightcraft-web/src/web.rs
+@@ -492,6 +492,7 @@ struct WebApp {
+     files: Files,
+     backend: Option<Backend>,
+     workers: Option<Workers>,
++    masks: crate::masks::AiMasks,
+     flushing: Rc<Cell<bool>>,
+     /// When the last save to storage failed (ms; 0 = never).
+     flush_failed_at: Rc<Cell<f64>>,
+@@ -648,6 +649,7 @@ impl WebApp {
+             files,
+             backend,
+             workers,
++            masks: crate::masks::AiMasks::new(cc.egui_ctx.clone()),
+             flushing: Rc::new(Cell::new(false)),
+             flush_failed_at: Rc::new(Cell::new(0.0)),
+             frozen,
+@@ -883,6 +885,7 @@ impl eframe::App for WebApp {
+             // its own thread, so it gets the budget every frame and applies it on the next store.
+             w.set_budget(self.app.session.cache_bytes());
+         }
++        self.masks.tick(&mut self.app.session.segmenter, self.workers.as_ref(), perf_now());
+         self.app.logic(ctx);
+         self.save();
+         if let Some(b) = &self.bridge {
+diff --git a/apps/lightcraft-web/src/workers.rs b/apps/lightcraft-web/src/workers.rs
+index 56f7abe..94c87d4 100644
+--- a/apps/lightcraft-web/src/workers.rs
++++ b/apps/lightcraft-web/src/workers.rs
+@@ -177,6 +177,8 @@ struct Inner {
+     preview_generation: CacheWatch,
+     workers: Vec<W>,
+     done: Vec<(Slot, RenderResult, f64)>,
++    /// The finished render for the AI mask models ([`Slot::AiMask`]): theirs, not the renderer's.
++    ai_input: Option<Result<Rendered, String>>,
+     next_id: u32,
+     /// (photo, level) → worker that last decoded it.
+     affinity: HashMap<(PhotoId, SourceLevel), usize>,
+@@ -193,6 +195,12 @@ struct Inner {
+ }
+ 
+ impl Inner {
++    fn split_ai_input(&mut self) {
++        if let Some(i) = self.done.iter().position(|(slot, ..)| *slot == Slot::AiMask) {
++            self.ai_input = Some(self.done.swap_remove(i).1.rendered);
++        }
++    }
++
+     fn observe_cache(&mut self, cache: &Arc<PreviewCache>, generation: u64) {
+         let gone = self.preview_generation.observe(cache, generation, &mut self.index);
+         if !gone.is_empty()
+@@ -237,6 +245,7 @@ impl Workers {
+             preview_generation: CacheWatch::new(cache),
+             workers: Vec::new(),
+             done: Vec::new(),
++            ai_input: None,
+             next_id: 0,
+             affinity: HashMap::new(),
+             index,
+@@ -416,6 +425,13 @@ impl Workers {
+         ));
+     }
+ 
++    /// The finished [`Slot::AiMask`] render, once.
++    pub fn take_ai_input(&self) -> Option<Result<Rendered, String>> {
++        let mut g = self.0.borrow_mut();
++        g.split_ai_input();
++        g.ai_input.take()
++    }
++
+     /// The thumbnail index as JSON if it changed since the last call (the host saves it).
+     pub fn take_index_if_dirty(&self) -> Option<Vec<u8>> {
+         let mut g = self.0.borrow_mut();
+@@ -534,6 +550,7 @@ impl RenderOffload for Workers {
+             g.observe_cache(&cache, cache.generation());
+         }
+         g.inline_this_frame = false;
++        g.split_ai_input();
+         std::mem::take(&mut g.done)
+     }
+ }
+diff --git a/crates/engine/src/cmd/masks.rs b/crates/engine/src/cmd/masks.rs
+index 171435e..782bb5d 100644
+--- a/crates/engine/src/cmd/masks.rs
++++ b/crates/engine/src/cmd/masks.rs
+@@ -267,7 +267,7 @@ pub fn specs() -> Vec<CommandSpec> {
+                     masks.push(Mask {
+                         id: next,
+                         name: name.unwrap_or_else(|| format!("Mask {next}")),
+-                        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }],
++                        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: bool_or(p, "invert", false) && kind == "prompt", shape }],
+                         adjust,
+                         ..Default::default()
+                     });
+diff --git a/crates/engine/src/segment.rs b/crates/engine/src/segment.rs
+index 3f95c31..71f3788 100644
+--- a/crates/engine/src/segment.rs
++++ b/crates/engine/src/segment.rs
+@@ -15,10 +15,16 @@
+ //! commands return at once and [`Session::segment_poll`] applies the results; without it (CLI,
+ //! MCP, tests) they wait for the worker.
+ 
+-#[cfg(feature = "sam")]
++#[cfg(all(feature = "sam", not(target_arch = "wasm32")))]
+ mod download;
+-#[cfg(feature = "sam")]
++#[cfg(all(feature = "sam", not(target_arch = "wasm32")))]
+ mod worker;
++// the web build: its host computes the masks
++#[cfg(all(feature = "sam", target_arch = "wasm32"))]
++#[path = "segment/host.rs"]
++mod worker;
++#[cfg(all(feature = "sam", target_arch = "wasm32"))]
++pub use worker::{Ask, Click as HostClick, HostJob};
+ 
+ use std::path::PathBuf;
+ 
+@@ -130,8 +136,10 @@ pub struct Segmenter {
+     messages: Vec<String>,
+     #[cfg(feature = "sam")]
+     worker: worker::Worker,
+-    #[cfg(feature = "sam")]
++    #[cfg(all(feature = "sam", not(target_arch = "wasm32")))]
+     download: download::Downloader,
++    /// What the host is doing for the request it computes (shown in the Masking panel).
++    pub host_progress: Option<String>,
+     #[cfg(feature = "sam")]
+     results: (std::sync::mpsc::Sender<worker::Outcome>, std::sync::mpsc::Receiver<worker::Outcome>),
+ }
+@@ -148,8 +156,9 @@ impl Default for Segmenter {
+             messages: Vec::new(),
+             #[cfg(feature = "sam")]
+             worker: worker::Worker::default(),
+-            #[cfg(feature = "sam")]
++            #[cfg(all(feature = "sam", not(target_arch = "wasm32")))]
+             download: download::Downloader::default(),
++            host_progress: None,
+             #[cfg(feature = "sam")]
+             results: std::sync::mpsc::channel(),
+         }
+@@ -161,19 +170,20 @@ impl Segmenter {
+     pub const AVAILABLE: bool = cfg!(feature = "sam");
+ 
+     pub fn remote_endpoint(&self) -> Option<String> {
+-        #[cfg(feature = "sam")]
++        #[cfg(all(feature = "sam", not(target_arch = "wasm32")))]
+         return lightcraft_segment::remote::configured();
+-        #[cfg(not(feature = "sam"))]
++        #[cfg(not(all(feature = "sam", not(target_arch = "wasm32"))))]
+         None
+     }
+ 
+     /// Whether the local model files are in place.
+     pub fn installed(&self) -> bool {
+-        #[cfg(feature = "sam")]
++        #[cfg(all(feature = "sam", not(target_arch = "wasm32")))]
+         if let Some(dir) = &self.dir {
+             return lightcraft_segment::is_model_dir(dir);
+         }
+-        false
++        // (the web build's host brings its own models)
++        cfg!(all(feature = "sam", target_arch = "wasm32"))
+     }
+ 
+     /// Whether requests are queued or running (loading, analyzing the photo, a click…).
+@@ -186,9 +196,9 @@ impl Segmenter {
+ 
+     /// Whether the slow part runs now: loading the model or analyzing a photo.
+     pub fn analyzing(&self) -> bool {
+-        #[cfg(feature = "sam")]
++        #[cfg(all(feature = "sam", not(target_arch = "wasm32")))]
+         return self.worker.encoding();
+-        #[cfg(not(feature = "sam"))]
++        #[cfg(not(all(feature = "sam", not(target_arch = "wasm32"))))]
+         false
+     }
+ 
+@@ -202,9 +212,9 @@ impl Segmenter {
+ 
+     /// Whether the model is in memory (it is unloaded after a while without use).
+     pub fn loaded(&self) -> bool {
+-        #[cfg(feature = "sam")]
++        #[cfg(all(feature = "sam", not(target_arch = "wasm32")))]
+         return self.worker.loaded();
+-        #[cfg(not(feature = "sam"))]
++        #[cfg(not(all(feature = "sam", not(target_arch = "wasm32"))))]
+         false
+     }
+ 
+@@ -215,7 +225,7 @@ impl Segmenter {
+ 
+     /// The model download's state.
+     pub fn download_status(&self) -> DownloadStatus {
+-        #[cfg(feature = "sam")]
++        #[cfg(all(feature = "sam", not(target_arch = "wasm32")))]
+         {
+             let s = self.download.status();
+             DownloadStatus {
+@@ -228,18 +238,18 @@ impl Segmenter {
+                 finished: s.finished,
+             }
+         }
+-        #[cfg(not(feature = "sam"))]
++        #[cfg(not(all(feature = "sam", not(target_arch = "wasm32"))))]
+         DownloadStatus::default()
+     }
+ 
+     /// Where the model is downloaded from, in order (the user's mirrors first).
+     pub fn mirrors(&self) -> Vec<String> {
+-        #[cfg(feature = "sam")]
++        #[cfg(all(feature = "sam", not(target_arch = "wasm32")))]
+         {
+             let env = std::env::var(lightcraft_segment::fetch::MIRRORS_ENV).ok();
+             lightcraft_segment::fetch::mirrors(env.as_deref(), self.mirrors_file.as_deref())
+         }
+-        #[cfg(not(feature = "sam"))]
++        #[cfg(not(all(feature = "sam", not(target_arch = "wasm32"))))]
+         Vec::new()
+     }
+ 
+@@ -255,7 +265,10 @@ impl Segmenter {
+         if !Self::AVAILABLE {
+             return Err(other("AI masks are not available in this build"));
+         }
+-        #[cfg(feature = "sam")]
++        if cfg!(all(feature = "sam", target_arch = "wasm32")) {
++            return Ok(PathBuf::new());
++        }
++        #[cfg(all(feature = "sam", not(target_arch = "wasm32")))]
+         if lightcraft_segment::remote::configured().is_some() {
+             return Ok(PathBuf::new());
+         }
+@@ -287,7 +300,7 @@ impl Segmenter {
+         if self.installed() {
+             return Ok(false);
+         }
+-        #[cfg(feature = "sam")]
++        #[cfg(all(feature = "sam", not(target_arch = "wasm32")))]
+         {
+             let mirrors = self.mirrors();
+             if mirrors.is_empty() {
+@@ -295,7 +308,7 @@ impl Segmenter {
+             }
+             self.download.start(lightcraft_segment::fetch::SAM3_FILES, mirrors, dir, lightcraft_segment::fetch::options(), activity, "SAM 3")
+         }
+-        #[cfg(not(feature = "sam"))]
++        #[cfg(not(all(feature = "sam", not(target_arch = "wasm32"))))]
+         {
+             let _ = (dir, activity);
+             Ok(false)
+@@ -304,13 +317,20 @@ impl Segmenter {
+ 
+     /// Stop a running download (its partial files stay, to resume). False when none runs.
+     pub fn cancel_download(&self) -> bool {
+-        #[cfg(feature = "sam")]
++        #[cfg(all(feature = "sam", not(target_arch = "wasm32")))]
+         return self.download.cancel();
+-        #[cfg(not(feature = "sam"))]
++        #[cfg(not(all(feature = "sam", not(target_arch = "wasm32"))))]
+         false
+     }
+ }
+ 
++/// Whether `text` asks for the background, which the web build's host answers with the subject:
++/// the selection is then everything else.
++#[cfg_attr(not(feature = "sam"), allow(dead_code))]
++fn names_background(text: &str) -> bool {
++    cfg!(all(feature = "sam", target_arch = "wasm32")) && ["background", "fundo"].contains(&text.trim().to_lowercase().as_str())
++}
++
+ /// Mix `v` into a 64-bit hash.
+ #[cfg_attr(not(feature = "sam"), allow(dead_code))]
+ fn mix(h: u64, v: u64) -> u64 {
+@@ -404,8 +424,8 @@ impl Session {
+ 
+     /// Clicks (in normalized photo coordinates) for the model.
+     #[cfg(feature = "sam")]
+-    fn model_clicks(clicks: &[Click]) -> Vec<lightcraft_segment::Click> {
+-        clicks.iter().map(|c| lightcraft_segment::Click { x: c.at.x as f32, y: c.at.y as f32, positive: c.include }).collect()
++    fn model_clicks(clicks: &[Click]) -> Vec<worker::Click> {
++        clicks.iter().map(|c| worker::Click { x: c.at.x as f32, y: c.at.y as f32, positive: c.include }).collect()
+     }
+ 
+     /// A worker request about photo `id` (the render job for its model input goes along; the
+@@ -676,6 +696,7 @@ impl Session {
+             Tag::NewPrompt { photo, mask, op, name, text } => {
+                 let seg = match o.result {
+                     Ok(Some(seg)) => seg,
++                    Ok(None) if cfg!(all(feature = "sam", target_arch = "wasm32")) => return polled.messages.push("Nothing like that was found in this photo. Try other words, or Object.".into()),
+                     Ok(None) => return polled.messages.push(format!("Nothing matching “{text}” was found in this photo.")),
+                     Err(e) => return polled.messages.push(e),
+                 };
+@@ -683,7 +704,7 @@ impl Session {
+                     return polled.messages.push(format!("The photo changed before “{text}” was found; try again."));
+                 }
+                 let Ok(seg) = serde_json::to_value(seg) else { return };
+-                let mut p = serde_json::json!({"kind": "prompt", "text": text, "seg": seg});
++                let mut p = serde_json::json!({"kind": "prompt", "text": text, "seg": seg, "invert": names_background(&text)});
+                 if let Some(n) = name {
+                     p["name"] = serde_json::json!(n);
+                 }
+diff --git a/crates/engine/src/segment/host.rs b/crates/engine/src/segment/host.rs
+new file mode 100644
+index 0000000..d87a07e
+--- /dev/null
++++ b/crates/engine/src/segment/host.rs
+@@ -0,0 +1,183 @@
++//! AI mask requests computed outside the engine: the web build's host runs its own models in a
++//! browser worker. Same interface to the session as the native worker (`worker.rs`); instead of
++//! a thread there is a queue the host empties ([`Segmenter::take_host_job`]) and answers
++//! ([`HostJob::finish`]).
++
++use std::collections::VecDeque;
++use std::path::PathBuf;
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::sync::{Arc, mpsc};
++
++use lightcraft_develop::SegMask;
++
++use super::{Prompt, Segmenter, Tag};
++use crate::media::RenderJob;
++
++/// One click, normalized to the photo (or the part of it a detail pass covers).
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct Click {
++    pub x: f32,
++    pub y: f32,
++    pub positive: bool,
++}
++
++/// What to compute.
++#[derive(Clone)]
++pub enum Kind {
++    Prepare,
++    Clicks(Vec<Click>),
++    Text(String),
++    Detail { prompt: Prompt, region: [f64; 4] },
++}
++
++/// One request.
++pub struct Job {
++    pub dir: PathBuf,
++    /// Which photo and look the request is about (0: a detail pass, never cached).
++    pub key: u64,
++    pub render: Option<RenderJob>,
++    pub missing: Option<String>,
++    pub kind: Kind,
++    pub tag: Tag,
++    pub reply: mpsc::Sender<Outcome>,
++}
++
++/// A finished request.
++pub struct Outcome {
++    pub tag: Tag,
++    pub result: Result<Option<SegMask>, String>,
++    pub superseded: bool,
++    pub notice: Option<String>,
++}
++
++#[derive(Default)]
++struct Counters {
++    pending: AtomicUsize,
++    detail: AtomicUsize,
++}
++
++/// Counts a request from when it is queued until its answer is on its way (or it is dropped).
++struct Counted {
++    counters: Arc<Counters>,
++    detail: bool,
++}
++
++impl Counted {
++    fn counter(&self) -> &AtomicUsize {
++        if self.detail { &self.counters.detail } else { &self.counters.pending }
++    }
++}
++
++impl Drop for Counted {
++    fn drop(&mut self) {
++        self.counter().fetch_sub(1, Ordering::SeqCst);
++    }
++}
++
++/// The session's queue of requests.
++#[derive(Default)]
++pub struct Worker {
++    queue: VecDeque<(Job, Counted)>,
++    counters: Arc<Counters>,
++}
++
++impl Worker {
++    pub fn pending(&self) -> usize {
++        self.counters.pending.load(Ordering::SeqCst)
++    }
++
++    pub fn detail(&self) -> usize {
++        self.counters.detail.load(Ordering::SeqCst)
++    }
++
++    pub fn submit(&mut self, job: Job) -> Result<(), String> {
++        let counted = Counted { counters: self.counters.clone(), detail: matches!(job.kind, Kind::Detail { .. }) };
++        counted.counter().fetch_add(1, Ordering::SeqCst);
++        self.queue.push_back((job, counted));
++        Ok(())
++    }
++}
++
++/// Whether `later` makes `job` pointless (it asks for the same selection again).
++fn supersedes(later: &Job, job: &Job) -> bool {
++    match (&later.tag, &job.tag) {
++        (Tag::Prepare, Tag::Prepare) => later.key == job.key,
++        (Tag::Clicks { photo: a, mask: am, comp: ac, .. }, Tag::Clicks { photo: b, mask: bm, comp: bc, .. }) => (a, am, ac) == (b, bm, bc),
++        _ => false,
++    }
++}
++
++/// What the host is asked to find in the photo it rendered.
++pub enum Ask {
++    /// Nothing yet: analyze the photo so the first click is fast.
++    Prepare,
++    Clicks(Vec<Click>),
++    Text(String),
++}
++
++/// A request for the host: render [`HostJob::render`], find [`HostJob::ask`] in it, [`HostJob::finish`].
++pub struct HostJob {
++    /// The same key means the same picture (0: never reuse it).
++    pub key: u64,
++    pub ask: Ask,
++    render: Option<RenderJob>,
++    region: Option<[f64; 4]>,
++    tag: Tag,
++    reply: mpsc::Sender<Outcome>,
++    counted: Counted,
++}
++
++impl HostJob {
++    /// The render whose result the models look at.
++    pub fn take_render(&mut self) -> Option<RenderJob> {
++        self.render.take()
++    }
++
++    /// Answer with `side × side` logits over the rendered picture (`None`: nothing found).
++    pub fn finish(self, result: Result<Option<(usize, Vec<f32>)>, String>) {
++        let result = match result {
++            Ok(Some((side, l))) if side == 0 || side > lightcraft_develop::segmask::MAX_SIDE || l.len() != side * side => {
++                Err("The AI mask models gave an unusable answer".to_string())
++            }
++            Ok(found) => Ok(found.map(|(side, l)| match self.region {
++                Some(r) => SegMask::from_logits_in(side, &l, r),
++                None => SegMask::from_logits(side, &l),
++            })),
++            Err(e) => Err(e),
++        };
++        drop(self.counted);
++        let _ = self.reply.send(Outcome { tag: self.tag, result, superseded: false, notice: None });
++    }
++}
++
++/// `clicks` in the coordinates of `region`, those inside it.
++fn clicks_in(clicks: &[super::Click], region: [f64; 4]) -> Vec<Click> {
++    let (w, h) = (region[2] - region[0], region[3] - region[1]);
++    clicks
++        .iter()
++        .map(|c| Click { x: ((c.at.x - region[0]) / w) as f32, y: ((c.at.y - region[1]) / h) as f32, positive: c.include })
++        .filter(|c| (0.0..=1.0).contains(&c.x) && (0.0..=1.0).contains(&c.y))
++        .collect()
++}
++
++impl Segmenter {
++    /// The next request for the host to compute (one at a time, in order).
++    pub fn take_host_job(&mut self) -> Option<HostJob> {
++        while let Some((job, counted)) = self.worker.queue.pop_front() {
++            if self.worker.queue.iter().any(|(later, _)| supersedes(later, &job)) {
++                drop(counted);
++                let _ = job.reply.send(Outcome { tag: job.tag, result: Ok(None), superseded: true, notice: None });
++                continue;
++            }
++            let (ask, region) = match job.kind {
++                Kind::Prepare => (Ask::Prepare, None),
++                Kind::Clicks(c) => (Ask::Clicks(c), None),
++                Kind::Text(t) => (Ask::Text(t), None),
++                Kind::Detail { prompt: Prompt::Text(t), region } => (Ask::Text(t), Some(region)),
++                Kind::Detail { prompt: Prompt::Clicks(c), region } => (Ask::Clicks(clicks_in(&c, region)), Some(region)),
++            };
++            return Some(HostJob { key: job.key, ask, render: job.render, region, tag: job.tag, reply: job.reply, counted });
++        }
++        None
++    }
++}
+diff --git a/crates/engine/src/segment/worker.rs b/crates/engine/src/segment/worker.rs
+index efbb1c2..f547b91 100644
+--- a/crates/engine/src/segment/worker.rs
++++ b/crates/engine/src/segment/worker.rs
+@@ -24,6 +24,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
+ use std::time::Duration;
+ 
+ use lightcraft_develop::SegMask;
++pub use lightcraft_segment::Click;
+ use lightcraft_segment::{
+     Encoded, Sam3,
+     remote::{self, Operation, Request, text_logits},
+diff --git a/crates/ui-egui/locales/pt-br.json b/crates/ui-egui/locales/pt-br.json
+index b773afa..2f07167 100644
+--- a/crates/ui-egui/locales/pt-br.json
++++ b/crates/ui-egui/locales/pt-br.json
+@@ -72,6 +72,21 @@
+   "Alt Text": "Texto alternativo",
+   "Always": "Sempre",
+   "Amount": "Quantidade",
++  "Downloading the AI masks (only the first time)…": "Baixando a IA das máscaras (só na primeira vez)…",
++  "Starting the AI masks…": "Iniciando a IA das máscaras…",
++  "Nothing like that was found in this photo. Try other words, or Object.": "Nada parecido foi encontrado nesta foto. Tente outras palavras, ou use Objeto.",
++  "The AI masks stopped working; try again": "A IA das máscaras parou; tente de novo",
++  "The AI masks could not start in this browser": "A IA das máscaras não conseguiu iniciar neste navegador",
++  "The photo could not be prepared for AI masks": "Não foi possível preparar a foto para a IA das máscaras",
++  "The AI mask models gave an unusable answer": "A IA das máscaras deu uma resposta inválida; tente de novo",
++  "Your session has ended: sign in again": "Sua sessão terminou: entre de novo",
++  "The AI masks could not be prepared; try again in a minute": "Não foi possível preparar a IA das máscaras; tente de novo em um minuto",
++  "The AI masks could not be downloaded; check the connection": "Não foi possível baixar a IA das máscaras; confira a conexão",
++  "The downloaded AI masks are damaged; try again": "O download da IA das máscaras veio danificado; tente de novo",
++  "click the object to include it first": "Clique primeiro no objeto a incluir",
++  "Mask": "Máscara",
++  "Tool Overlay": "Pinos e guias",
++  "Cycle Tool Overlay": "Alternar pinos e guias",
+   "Analyzing the photo for AI masks…": "Analisando a foto para máscaras de IA…",
+   "Any Searchable Text": "Qualquer texto pesquisável",
+   "Any camera": "Qualquer câmera",
+@@ -1646,7 +1661,7 @@
+   "days": "dias",
+   "discarding smart previews": "descartando pré-visualizações inteligentes",
+   "doesn't contain": "não contém",
+-  "e.g. sky · the red car · car, road": "ex.: sky · the red car · car, road (em inglês)",
++  "e.g. sky · the red car · car, road": "ex.: céu · o carro vermelho · carro, estrada",
+   "ends with": "termina com",
+   "false": "não",
+   "green": "verde",
+diff --git a/crates/ui-egui/src/app.rs b/crates/ui-egui/src/app.rs
+index 7442597..88307cf 100644
+--- a/crates/ui-egui/src/app.rs
++++ b/crates/ui-egui/src/app.rs
+@@ -586,7 +586,7 @@ impl LightcraftApp {
+         if lightcraft_engine::segment::Segmenter::AVAILABLE && e.kind == ErrorKind::ModelMissing(AiModel::Sam3) {
+             self.offer_sam_download(then);
+         } else {
+-            self.toast_error(ctx, e.message);
++            self.toast_error(ctx, crate::i18n::tr(&e.message));
+         }
+     }
+ 
+diff --git a/crates/ui-egui/src/panels/masking.rs b/crates/ui-egui/src/panels/masking.rs
+index ce28482..f5e1414 100644
+--- a/crates/ui-egui/src/panels/masking.rs
++++ b/crates/ui-egui/src/panels/masking.rs
+@@ -146,6 +146,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+                             app.ui.tool = kind.to_string();
+                             let _ = app.run("mask.add", json!({"kind": kind}));
+                         }
++                        k if hosted_text(k).is_some() => start_hosted(app, ui.ctx(), k, "new"),
+                         k => {
+                             let _ = app.run("mask.add", json!({"kind": k}));
+                         }
+@@ -167,11 +168,16 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+         } else {
+             None
+         };
+-        if let Some(status) = status {
++        // "text|percent" while the web build's host fetches its models
++        let hosted = seg.host_progress.as_deref().map(|p| match p.split_once('|') {
++            Some((text, percent)) => format!("{} {percent} %", crate::i18n::tr(text)),
++            None => crate::i18n::tr(p).to_string(),
++        });
++        if let Some(status) = hosted.or_else(|| status.map(|s| crate::i18n::tr(s).to_string())) {
+             ui.add_space(4.0);
+             ui.horizontal_top(|ui| {
+                 crate::progress::spinner(ui, 14.0);
+-                ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr(status)).color(t.text_dim)).wrap());
++                ui.add(egui::Label::new(egui::RichText::new(status).color(t.text_dim)).wrap());
+             });
+             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+         }
+@@ -237,7 +243,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+                 continue;
+             }
+             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+-            crate::widgets::announce_selected(&resp, m.name.clone(), Some(m.id) == app.session.active_mask);
++            crate::widgets::announce_selected(&resp, shown_name(&m.name), Some(m.id) == app.session.active_mask);
+             register(ui, format!("mask:{}", m.id), r);
+             ui.painter().rect_filled(
+                 r,
+@@ -254,12 +260,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+             paint(ui.painter(), Rect::from_min_size(r.min + vec2(8.0, 7.0), vec2(16.0, 16.0)), icon, t.text_label);
+             // a long name is cut short (with …) before the eye, the full name on hover
+             let color = if m.visible { t.text } else { t.text_disabled };
+-            let g = one_line(ui.painter(), &m.name, t.font(13.0), color, r.width() - 32.0 - 32.0);
++            let g = one_line(ui.painter(), &shown_name(&m.name), t.font(13.0), color, r.width() - 32.0 - 32.0);
+             let elided = g.elided;
+             let at = pos2(r.left() + 32.0, r.center().y - g.size().y / 2.0);
+             register(ui, format!("maskName:{}", m.id), Rect::from_min_size(at, g.size()));
+             ui.painter().galley(at, g, color);
+-            let resp = if elided { resp.on_hover_text(&m.name) } else { resp };
++            let resp = if elided { resp.on_hover_text(shown_name(&m.name)) } else { resp };
+             // show / hide on hover (and always while hidden)
+             // (the pointer test, not `hovered`: over the eye, the row itself no longer counts as hovered)
+             if ui.rect_contains_pointer(r) || !m.visible {
+@@ -309,7 +315,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+         for (i, c) in m.components.iter().enumerate() {
+             let (kind, icon) = kind_label(&c.shape);
+             let label = c.name.clone().unwrap_or_else(|| match &c.shape {
+-                MaskShape::Prompt { text, .. } => format!("“{text}”"),
++                MaskShape::Prompt { text, .. } => format!("“{}”", crate::i18n::tr(text)),
+                 _ => menu_label(kind).to_string(),
+             });
+             ui.horizontal(|ui| {
+@@ -713,6 +719,45 @@ fn needs_model(app: &mut LightcraftApp, kind: &str, op: &str) -> bool {
+     missing
+ }
+ 
++/// The automatic name ("Mask 3") in the interface language; a name the user gave as it is.
++fn shown_name(name: &str) -> String {
++    match name.strip_prefix("Mask ") {
++        Some(n) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => format!("{} {n}", crate::i18n::tr("Mask")),
++        _ => name.to_string(),
++    }
++}
++
++/// The web build's host finds Subject, Sky and Background with its models (elsewhere they are heuristics): what
++/// to ask it for.
++fn hosted_text(kind: &str) -> Option<&'static str> {
++    if !cfg!(target_arch = "wasm32") || !lightcraft_engine::segment::Segmenter::AVAILABLE {
++        return None;
++    }
++    match kind {
++        "subject" => Some("Subject"),
++        "sky" => Some("Sky"),
++        "background" => Some("Background"),
++        _ => None,
++    }
++}
++
++/// Start a [`hosted_text`] selection: a new mask, or a component of the selected one combined by `op`. It appears
++/// when it is computed, like a Describe one.
++fn start_hosted(app: &mut LightcraftApp, ctx: &egui::Context, kind: &str, op: &str) {
++    let Some(text) = hosted_text(kind) else { return };
++    if app.session.segmenter.busy() {
++        return; // (a second click while the first one is computed)
++    }
++    let r = if op == "new" {
++        app.run_typed("mask.add", json!({"kind": "prompt", "text": text, "name": crate::i18n::tr(text)}))
++    } else {
++        app.run_typed("mask.addComponent", json!({"op": op, "kind": "prompt", "text": text}))
++    };
++    if let Err(e) = r {
++        app.ai_error(ctx, e, None);
++    }
++}
++
+ /// Start an Object selection (SAM 3 clicks): a new mask, or a component of the selected one
+ /// combined by `op`; the photo is analyzed meanwhile (in the background).
+ pub(crate) fn start_object(app: &mut LightcraftApp, ctx: &egui::Context, op: &str) {
+@@ -866,6 +911,8 @@ fn component_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, op: &str) {
+         if b.clicked() {
+             if kind == "brush" {
+                 let _ = app.run("tool.brush", json!({"op": op}));
++            } else if hosted_text(kind).is_some() {
++                start_hosted(app, ui.ctx(), kind, op);
+             } else {
+                 let _ = app.run("mask.addComponent", json!({"op": op, "kind": kind}));
+             }
+diff --git a/crates/ui-egui/src/render.rs b/crates/ui-egui/src/render.rs
+index e8c3a90..2593025 100644
+--- a/crates/ui-egui/src/render.rs
++++ b/crates/ui-egui/src/render.rs
+@@ -26,6 +26,8 @@ use std::sync::Arc;
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+ pub enum Slot {
++    /// What the AI mask models look at (the web build: the host takes the result, nothing is shown).
++    AiMask,
+     Thumb(PhotoId),
+     /// A thumbnail's stand-in (embedded preview of an unedited raw).
+     ThumbQuick(PhotoId),

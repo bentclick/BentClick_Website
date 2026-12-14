@@ -48,11 +48,11 @@ describe("policies", () => {
 });
 
 describe("editor policy", () => {
-  it("allows WebAssembly but never eval, and no outside network", () => {
-    const policy = lightcraftCsp();
+  it("allows WebAssembly but never eval, and no network beyond the site and its bucket", () => {
+    const policy = lightcraftCsp(PROD);
     expect(policy).toContain("'wasm-unsafe-eval'");
     expect(policy).not.toContain("'unsafe-eval'");
-    expect(policy).toContain("connect-src 'self';");
+    expect(policy).toContain(`connect-src 'self' ${STORAGE};`);
     expect(policy).toContain("frame-ancestors 'self'");
   });
 

@@ -137,6 +137,7 @@ photographers/{userId}/collections/{collectionId}/thumbnails/{photoId}.webp
 photographers/{userId}/archives/{downloadJobId}.zip
 photographers/{userId}/brand/{logo|favicon|watermark-{id}}.{ext}
 photographers/{userId}/portfolio/{albumId}/{originals|previews|thumbnails}/{imageId}.{ext}
+system/ai-models/{sha256}                      # models of the editor's AI masks, shared, fetched on first use
 ```
 
 > Deviation from the brief: keys are partitioned by **collection**, not gallery. Galleries are sets that photos move between; keying by gallery would force object copies on every "move to gallery".
@@ -360,5 +361,6 @@ Photographer branding in client galleries (logo, accent, font pair from a curate
 | 17 | RAW editor in the dashboard: our LightCraft web build (official tag + patches in `vendor/lightcraft`) in a same-origin frame (`public/lightcraft`, `components/admin/develop`, `lightcraftCsp`) | done |
 | 18 | Work on a client's selection: "Revelar seleção" / "Só as não editadas" open it in the editor (`?selecao=`, `?pendentes=1`), edited badge and count on the selection page; "Adicionar ao portfólio" from any collection | done |
 | 13 | Photographer portrait (About + home), contact form → leads ("Contatos" in the dashboard, convert to client, e-mail notification) | done |
+| 19 | AI masks in the RAW editor (Object, Describe, Subject, Sky, Background): models run in the browser (`vendor/lightcraft/ai`), served by `POST /api/ai-models/[file]` from the private bucket | done |
 
 Public pages use ISR (`revalidate = 600`) and therefore read the database at build time.
